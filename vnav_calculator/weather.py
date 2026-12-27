@@ -14,7 +14,6 @@ warnings.filterwarnings("ignore", category=FutureWarning)
 
 #DOWNLOADING AND LOADING THE WEATHER
 
-#local_path = "C://Users//nstup//source//repos//vnav_calculator//vnav_calculator"
 local_path = os.path.dirname(__file__)
 
 def get_gfs_time():
