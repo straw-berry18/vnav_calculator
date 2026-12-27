@@ -222,3 +222,4 @@ __marimo__/
 # Streamlit
 .streamlit/secrets.toml
 /.vs/vnav_calculator.slnx
+/vnav_calculator/navdata_2613

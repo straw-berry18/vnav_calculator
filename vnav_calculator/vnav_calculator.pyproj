@@ -4,7 +4,7 @@
     <SchemaVersion>2.0</SchemaVersion>
     <ProjectGuid>3a19d365-f780-44c1-9f8d-0c734632c8e0</ProjectGuid>
     <ProjectHome>.</ProjectHome>
-    <StartupFile>run.py</StartupFile>
+    <StartupFile>route_parser.py</StartupFile>
     <SearchPath>
     </SearchPath>
     <WorkingDirectory>.</WorkingDirectory>
@@ -23,7 +23,9 @@
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="fpln_tools.py" />
+    <Compile Include="physics2.py" />
     <Compile Include="plotter.py" />
+    <Compile Include="route_parser.py" />
     <Compile Include="three_d_renderer.py" />
     <Compile Include="run.py" />
     <Compile Include="utils.py" />
