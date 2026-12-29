@@ -2,12 +2,8 @@
 """ parsing an existing route with altitude and speed constraints
 using the Navigraph Navdata designed for the PMDG suite in P3D """
 
-EXAMPLE = "LOWW/34 N0447F230 ADAM1D ADAMA DCT VEDER L140 ALAMU/N0472F410 DCT EPARI DCT PARAK DCT VAGEN DCT MAKED UL617 KEA UL607 GIVIS T514 XAVIS XAVI1A LGIR/27"
-EXAMPLE2 = "OMDB/12R N0483F320 DAVM4G DAVMO M318 GABKO M317 RADEB N440 EMINI Z748 SRJ W32 ROVAD/N0475F340 Y4 DHN R794 NSH N39 ULDUS P574 AKUKU/N0467F360 P574 NOGBU/N0468F350 N60 KOLIB/N0466F360 N60 LOKOZ M158 LEDGI M161 MOF T793 ALOPU T173 SONIB T533 GIMON T532 NIRUT DCT 78N030E/N464F380 82N000E/M082F390 DCT PELRI/N0470F380 DCT 84N080W 81N100W 75N110W/N0465F400 70N115W/N0470F390 65N117W/N0473F410 60N118W DCT YQU DCT YDC DCT LMT J65 RBL DCT MRRLO DCT KSFO/10R"
-EXAMPLE3 = "EDDF/07R N488F320 MARU6E MARUN NEMAL NEMA2W LOWW/34"
-EXAMPLE4 = "UUEE/06R K0868F400 LIDR3F LIDRI T781 REPNU N858 BENIM L29 LAFAT DCT VABER DCT KORUP DCT KOMIB DCT LOHRE DCT BETEX DCT IDOSA UN857 TOLVU/N0463F390 DCT RAPOR DCT VEDUS VEDU9J LFPG/26L"
-
 from dataclasses import dataclass
+from collections import defaultdict
 from enum import Enum
 import math
 import os
@@ -95,7 +91,6 @@ class Waypoint:
 
         return f"{self.name:7s} {via:6s} {alt_c} {spd_c} {alt_f} {tas_f}"
 
-
 @dataclass(slots=True)
 class Route:
     dep_apt: str
@@ -108,29 +103,152 @@ class Route:
 
 @dataclass(slots=True)
 class Runway:
+    number: str
     lat: float
     lon: float
     course: float
     elevation: float
+    loc_freq: float | None = None
 
 @dataclass(slots=True)
 class Airport:
     icao: str
     lat: float
     lon: float
+    runways: list[Runway]
+    elevation_ft: float
     runway_in_use: str | None = None
-    runways: list[Runway] | None = None
 
 
-def fpln_parse(fpln: str):
+#NAVDATA LOADING
+@dataclass(slots=True)
+class AirwayLeg:
+    sequence: int
+    fix_name: str
+    lat: float
+    lon: float
+
+@dataclass
+class Navdata:
+    root: Path
+    fixes: dict[str, list[tuple[float, float]]] #dict with all of the fixes' and vor/ndb/adf names as keys and koordinates as values (from wpNavFIX.txt and wpNavAID.txt)
+    airways: dict[str, list[AirwayLeg]] #dict of all airways with identifiers as keys and all of the fixes as values (from wpNavRTE.txt)
+    airports: dict[str, tuple[float, float, float]] #dict of all airports with ICAO codes as keys and their coodrinates and elevations as values (from ARPT_RWY.dat)
+    runways: dict[str, list[Runway]] #dict of all runways with ICAO codes as keys and a list of runways as values
+
+    @classmethod
+    def from_dir(cls, root: Path) -> "Navdata":
+        nav_dir = root / "NavData"
+        airports, runways = cls._load_airports_and_runways(nav_dir / "ARPT_RWY.dat")
+        return cls(
+            root=root, 
+            fixes=cls._load_fixes(nav_dir / "wpNavFIX.txt", nav_dir / "wpNavAID.txt"),
+            airways=cls._load_airways(nav_dir / "wpNavRTE.txt"),
+            airports=airports,
+            runways=runways
+        )
+
+    @staticmethod
+    def _load_fixes(fixes_path: Path, aid_path: Path) -> dict[str, list[tuple[float, float]]]:
+        fixes: dict[str, list[tuple[float, float]]] = defaultdict(list)
+        with fixes_path.open("r", encoding="utf-8") as f:
+            for line in f:
+            #WW981                   WW981 47.950503  16.777628
+            #79W07                   79W07-79.000000-107.000000
+                if not line:
+                    continue
+                fix = line.split(" ", maxsplit=1)[1].lstrip()
+                name: str = line.split(" ")[0]
+                fix_lat = float(fix[5:15])
+                fix_lon = float(fix[15:26].strip("\n"))
+
+                fixes[name].append((fix_lat, fix_lon))
+
+        with aid_path.open("r", encoding="utf-8") as f:
+            for line in f:
+            #AITUTAKI                AI   NDB -18.824800-159.773433320.00N
+            #TEN CEL AV CESAR BOMBONAIUB  ILSD-18.872167 -48.221000109.30T
+            #         [0:24]      [24:29][29:33] [33:43]    [43:54] [54:60][61]
+            #          name         id    type    lat         lon    freq   ?
+                if not line:
+                    continue
+                name, aid_type, lat, lon, freq = [line[24:29], line[29:33], float(line[33:43]), float(line[43:54]), float(line[54:60])]
+
+                fixes[name].append((fix_lat, fix_lon))
+
+        return dict(fixes)
+
+    @staticmethod
+    def _load_airports_and_runways(path: Path) -> tuple[dict[str, tuple[float, float, float]], dict[str, list[Runway]]]:
+        airports: dict[str, tuple[float, float, float]] = {}
+        runways: dict[str, list[Runway]] = defaultdict(list)
+
+        with path.open("r", encoding="utf-8") as f:
+            #AP;EDDF;FRANKFURT/MAIN          ;50.033306;8.570456;363
+            #RW;07C;50.032617;8.534631;363;11055;066;066;13123
+            #RW;07L;50.037056;8.497078;363;11030;066;066;9186
+            #RW;07R;50.027542;8.534175;363;11095;066;066;13123
+            #RW;18;50.034169;8.525931;363;0;176;176;13123
+            #RW;25C;50.045128;8.586981;363;11155;246;246;13123
+            #RW;25L;50.040053;8.586531;363;11115;246;246;13123
+            #RW;25R;50.045825;8.533717;363;11135;246;246;9186
+            #FS;07R;50.027508;8.533969;364;11095;067;067;13102
+            #FS;07C;50.032612;8.534585;364;11055;067;067;13099
+            #FS;18;50.034420;8.525882;364;0;177;177;13123
+            #FS;25L;50.040020;8.586417;364;11115;247;247;13102
+            #FS;25C;50.045124;8.587026;364;11155;247;247;13099
+            current_icao: str = ""
+            for line in f:
+                if not line:
+                    continue
+
+                key: str = line.split(";")[0]
+                if key == "AP":
+                    _, icao, name, lat, lon, elev_ft = line.split(";")
+                    airports[icao] = (float(lat), float(lon), float(elev_ft))
+                    current_icao = icao
+                    continue
+                elif key == "RW":
+                    _, number, lat, lon, elev_ft, freq, brg, crs, len_ft = line.split(";")
+                    runways[current_icao].append(Runway(number, float(lat), float(lon), float(crs), float(elev_ft), float(freq) if freq != 0 else None))
+                else:
+                    continue
+            return airports, dict(runways)
+
+    @staticmethod
+    def _load_airways(path: Path) -> dict[str, list[AirwayLeg]]:
+        airways: dict[str, list[AirwayLeg]] = defaultdict(list)
+        with path.open("r", encoding="utf-8") as f:
+            for line in f:
+            #V16 001 LAX 33.933150 -118.432014
+            #V16 002 DODGR 33.929061 -118.138508
+            #V16 003 LAHAB 33.925653 -117.925894
+            #V16 004 PRADO 33.923169 -117.783806
+            #V16 005 WISUP 33.921986 -117.718908
+            #V16 006 PDZ 33.918336 -117.529997
+                if not line:
+                    continue
+
+                name, sequence, fix, lat, lon = line.split(" ")
+                airways[name].append(AirwayLeg(int(sequence)-1, fix, float(lat), float(lon)))
+
+        return dict(airways)
+
+    def sid_stars_path(self, icao: str) -> Path:
+        return self.root / "SIDSTARS" / f"{icao}.txt"
+
+
+def fpln_parse(navdata: Navdata, fpln: str):
     #MAIN
     waypoints: list[str] = fpln.split(" ")
 
     #airports
-    dep_icao, dep_runway = waypoints.pop(0).split("/") #departure airport icao code and runway
-    arr_icao, arr_runway = waypoints.pop(-1).split("/") #arrival airport icao code and runway
-    dep_apt: Airport = init_airport(dep_icao, dep_runway)
-    arr_apt: Airport = init_airport(arr_icao, arr_runway)
+    dep_icao, dep_rwy = waypoints.pop(0).split("/") #departure airport icao code and runway
+    arr_icao, arr_rwy = waypoints.pop(-1).split("/") #arrival airport icao code and runway
+    dep_runways: list[Runway] = init_runways(navdata, dep_icao)
+    arr_runways: list[Runway] = init_runways(navdata, arr_icao)
+    dep_apt: Airport = init_airport(navdata, dep_icao, dep_runways, dep_rwy)
+    arr_apt: Airport = init_airport(navdata, arr_icao, arr_runways, arr_rwy)
 
     #initial cruise
     init_cruise: str = waypoints.pop(0) #e.g. N0483F320
@@ -148,32 +266,20 @@ def fpln_parse(fpln: str):
     sid_wpts: list[Waypoint] = []
     star_wpts: list[Waypoint] = []
     if sid:
-        sid_wpts = sid_star(dep_apt, sid)[:-1]
+        sid_wpts = sid_star(navdata, dep_apt, sid)[:-1]
     if star:
-        star_wpts = sid_star(arr_apt, star)[1:]
+        star_wpts = sid_star(navdata, arr_apt, star)[1:]
     
 
-    enroute_waypoints: list[Waypoint] = parse_enroute(waypoints, dep_apt, init_crz_alt_ft, init_crz_tas_kts)
+    enroute_waypoints: list[Waypoint] = parse_enroute(navdata, waypoints, dep_apt, init_crz_alt_ft, init_crz_tas_kts)
     sid_wpts.extend(enroute_waypoints)
     sid_wpts.extend(star_wpts)
     wpts: list[Waypoint] = sid_wpts #all waypoints
 
     route = Route(dep_apt, arr_apt, wpts, init_crz_alt_ft, init_crz_tas_kts, sid=sid, star=star)
-    #print(*wpts, sep='\n')
-    
+    print(*wpts, sep='\n')
 
-def sid_star(apt: Airport, procedure: str) -> list[Waypoint]:
-    """takes in an airport object and the procedure's name and returns all of the fixes with their respective constraints"""
-    proc: Procedure = parse_sid_star(get_sid_star(apt, procedure))
-    proc_wpts: list[Waypoint] = [parse_waypoint(p, apt) for p in proc.waypoints]
-
-    for wpt in proc_wpts:
-        wpt.procedure = proc
-
-    return proc_wpts
-    
-
-def convert_cruise(cruise: str) -> tuple[float]:
+def convert_cruise(cruise: str) -> tuple[float, float]:
     """takes in an ICAO formatted string and returns the altitude in feet and true air speed in knots"""
     crz_alt_ft: float = float(cruise.split("F")[1])*100 #initial cruise altitude, ft
     if cruise[0] == "N": #if knots
@@ -185,9 +291,9 @@ def convert_cruise(cruise: str) -> tuple[float]:
 
     return crz_alt_ft, crz_tas_kts
 
-def get_sid_star(apt: Airport, procedure: str) -> str:
-    """takes in an airport object and the procedure's name and fetches that procedure in the NavData. returns a string with all of the fixes"""
-    target_apt_file = navdata_path / "SIDSTARS" / f"{apt.icao}.txt" #maybe it would be better to fetch the data directly from the {apt.icao}.txt file, but i'll sleep on it
+def sid_star(navdata: Navdata, apt: Airport, procedure: str) -> list[Waypoint]:
+    """takes in an airport object and the procedure's name and fetches that procedure in the NavData. returns a list with all of the waypoints within the procedure with all respective constraints"""
+    target_apt_file: Path = navdata.sid_stars_path(apt.icao)
     with target_apt_file.open("r", encoding="utf-8") as f:
         search_str_sid = f"SID {procedure}"
         search_str_star = f"STAR {procedure}"
@@ -195,7 +301,8 @@ def get_sid_star(apt: Airport, procedure: str) -> str:
         flag = False
         
         #sid/star lookup
-        for line in f:
+        lines = f.readlines()
+        for line in lines:
             if search_str_sid in line or search_str_star in line:
                 procedure_str = line
                 flag = True
@@ -212,39 +319,31 @@ def get_sid_star(apt: Airport, procedure: str) -> str:
                     procedure_str = proc_list[0] + additional_part + " FIX" + proc_list[1] #just putting the entire string back together
                     break
         
-    if procedure_str is None:
-        raise ValueError(f"SID/STAR {procedure} not found in {target_apt_file}")
+        if procedure_str is None:
+            raise ValueError(f"SID/STAR {procedure} not found in {target_apt_file}")
 
-    return procedure_str
+        #SID LEDV3C RNW 29 TRK 291 UNTIL 1000 FIX WW293 
+        #FIX WW230 AT OR ABOVE 4000 FIX WW266 FIX LEDVA
 
-def parse_sid_star(procedure_str: str) -> Procedure:
-    """takes in a string with all of the fixes in a procedure and returns a simple procedure object with all of the properties separated"""
-    #SID LANU1F RNW 16 FIX OVERFLY WW267 SPEED 205 
-    #TURN LEFT DIRECT FIX WW160 FIX WW468 FIX WW470 
-    #FIX WW471 FIX LANUX
+        #STAR NEMA2W.ALL FIX NEMAL AT OR ABOVE 9000 FIX NIMDU AT OR BELOW 33000 AT OR ABOVE 9000 
+        #FIX LIMRA AT OR ABOVE 9000 FIX GAMLI AT OR ABOVE 9000 FIX BARUG AT OR BELOW 17000 AT OR ABOVE 9000 
+        #FIX WW450 AT OR ABOVE 9000 FIX BALAD AT OR ABOVE 8000
 
-    #SID KOXE1C RNW 29 TRK 291 UNTIL 1000 TURN LEFT 
-    #DIRECT FIX WW296 FIX WW286 TURN LEFT DIRECT FIX WW387 
-    #FIX KOXER
+        wpts: list[str] = procedure_str.split(" ")
 
-    #SID LEDV3C RNW 29 TRK 291 UNTIL 1000 FIX WW293 
-    #FIX WW230 AT OR ABOVE 4000 FIX WW266 FIX LEDVA
+        kind:str = wpts.pop(0) #sid/star
+        name:str = wpts.pop(0) #actual designation e.g. LANU1F
 
-    #STAR NEMA2W.ALL FIX NEMAL AT OR ABOVE 9000 FIX NIMDU AT OR BELOW 33000 AT OR ABOVE 9000 
-    #FIX LIMRA AT OR ABOVE 9000 FIX GAMLI AT OR ABOVE 9000 FIX BARUG AT OR BELOW 17000 AT OR ABOVE 9000 
-    #FIX WW450 AT OR ABOVE 9000 FIX BALAD AT OR ABOVE 8000
+        wpts: list[str] = procedure_str.split("FIX")[1:]
+        proc: Procedure = Procedure(ProcedureType(kind), name, wpts)
+        proc_wpts: list[Waypoint] = [parse_waypoint(navdata, p, apt) for p in proc.waypoints]
 
-    wpts: list[str] = procedure_str.split(" ")
+        for wpt in proc_wpts:
+            wpt.procedure = proc
 
-    kind:str = wpts.pop(0) #sid/star
-    name:str = wpts.pop(0) #actual designation e.g. LANU1F
-    #runway:str = proc.pop(1) #runway number
+    return proc_wpts
 
-    wpts: list[str] = procedure_str.split("FIX")[1:]
-    return Procedure(ProcedureType(kind), name, wpts)
-
-
-def parse_waypoint(waypoint: str, apt: Airport) -> Waypoint:
+def parse_waypoint(navdata: Navdata, waypoint: str, apt: Airport) -> Waypoint:
     """takes in a fix identifier and a reference airport object and fetches the coordinates of a waypoint checking for duplicates 
     and picking the closest name-match to the specified airport"""
     #[' OVERFLY WW267 SPEED 205 TURN LEFT DIRECT ', ' WW160 ', ' WW468 ', ' WW470 ', ' WW471 ', ' LANUX\n']
@@ -253,76 +352,55 @@ def parse_waypoint(waypoint: str, apt: Airport) -> Waypoint:
     alt_constraint: AltitudeConstraint = parse_alt_constraint(waypoint)
     spd_constraint: SpeedConstraint = parse_spd_constraint(waypoint)
 
-    fixes_file = navdata_path / "NavData" / "wpNavFIX.txt"
-    with fixes_file.open("r", encoding="utf-8") as f:
-        #duplicates may arise.. e.g. NEMAL
-        #naive implementation of just subtracting the coordinates. subject to change
-        candidates: list = [fix for fix in f if name in fix]
-        #WW981                   WW981 47.950503  16.777628
-        #79W07                   79W07-79.000000-107.000000
+    #duplicates may arise.. e.g. NEMAL
+    #naive implementation of just subtracting the coordinates. subject to change
+    #WW981                   WW981 47.950503  16.777628
+    #79W07                   79W07-79.000000-107.000000
+    candidates: list[tuple[float, float]] = navdata.fixes[name]
 
     if len(candidates) == 0:
-        raise ValueError(f"{name} not found in {fixes_file}!")
+        raise ValueError(f"FIX {name} not found!")
 
     if len(candidates) > 1:
         for idx, fix in enumerate(candidates):
-            fix = fix.split(" ", maxsplit=1)[1].lstrip()
-            fix_lat = float(fix[5:15])
-            fix_lon = float(fix[15:26].strip("\n"))
+            fix_lat = candidates[idx][0]
+            fix_lon = candidates[idx][1]
             candidates[idx] = Waypoint(name, fix_lat, fix_lon, spd_constraint=spd_constraint, alt_constraint=alt_constraint)
-
         best = min(candidates, key=lambda wp: ((wp.lat - apt.lat) ** 2 + (((wp.lon - apt.lon + 180.0) % 360.0) - 180.0) ** 2))
     else:
-        fix = candidates[0].split(" ", maxsplit=1)[1].lstrip()
-        fix_lat = float(fix[5:15])
-        fix_lon = float(fix[15:26].strip("\n"))
+        fix_lat = candidates[0][0]
+        fix_lon = candidates[0][1]
         best = Waypoint(name, fix_lat, fix_lon, spd_constraint=spd_constraint, alt_constraint=alt_constraint)
-
     return best
+
 
     #   MISSING
     #transitions and approaches
     #!!!
 
-def parse_airway(airway: str, start_fix: str, end_fix: str) -> list[Waypoint]:
+def parse_airway(navdata: Navdata, airway: str, start_fix: str, end_fix: str) -> list[Waypoint]:
     """takes in an airway identifier as well as the entry and exit points and returns all of the fixes passed between the two specified fixes including the 'edges'"""
+    airway_fixes: list[AirwayLeg] = navdata.airways[airway]
     waypoints: list = []
-    airways_file = navdata_path / "NavData" / "wpNavRTE.txt"
-    with airways_file.open("r", encoding="utf-8") as f:
-        lines = f.readlines()
-        airway_idx: int
-        start_idx: int = None
-        end_idx: int = None
-        for idx, line in enumerate(lines):
-            #L140 003 VEDER 47.846389 17.980556
-            if airway == line.split(" ")[0] and line.split(" ")[1] == "001":
-                airway_idx = idx
-            if airway == line.split(" ")[0] and start_fix == line.split(" ")[2]:
-                start_idx = int(line.split(" ")[1])
-            elif airway == line.split(" ")[0] and end_fix == line.split(" ")[2]:
-                end_idx = int(line.split(" ")[1])
-            if start_idx and end_idx:
-                break
-        
-        step = 1 if start_idx<end_idx else -1
-        if step == 1:
-            start_idx = airway_idx+start_idx-1
-            end_idx = airway_idx+end_idx
-        else:
-            start_idx = airway_idx+start_idx-1 #some black magic with the indexes
-            end_idx = airway_idx+end_idx-2
+    start_wpt: AirwayLeg = next(leg for leg in airway_fixes if leg.fix_name == start_fix)
+    end_wpt: AirwayLeg = next(leg for leg in airway_fixes if leg.fix_name == end_fix)
 
-        for idx in range(start_idx, end_idx, step): #for every waypoint on the airway between start and end fixes
-            #currently runs over every waypoint including the starting one - check for duplicates later
-            line = lines[idx].split(" ")
-            name = line[2]
-            lat = float(line[3])
-            lon = float(line[4].strip("\n"))
-            waypoints.append(Waypoint(name, lat, lon, airway=airway))
-        return waypoints
+    step = 1 if start_wpt.sequence<end_wpt.sequence else -1
+    if step == 1:
+        end_wpt.sequence = end_wpt.sequence+1
+    else:
+        end_wpt.sequence = end_wpt.sequence-1
+
+    for idx in range(start_wpt.sequence, end_wpt.sequence, step): #for every waypoint on the airway between start and end fixes
+        #currently runs over every waypoint including the starting one - check for duplicates later
+        wpt: AirwayLeg = airway_fixes[idx]
+
+        waypoints.append(Waypoint(wpt.fix_name, wpt.lat, wpt.lon, airway=airway))
+
+    return waypoints
 
 
-def parse_enroute(enroute_wpts: list[str], dep_apt: Airport, init_crz_alt_ft: float, init_crz_tas_kts: float) -> list[Waypoint]:
+def parse_enroute(navdata: Navdata, enroute_wpts: list[str], dep_apt: Airport, init_crz_alt_ft: float, init_crz_tas_kts: float) -> list[Waypoint]:
     """takes in a list of the identifiers of all enroute fixes, a reference airport, initial cruise altitude and 
     initial cruise speed and returns a list of waypoint objects with their respective altitudes attached. supports step climbs."""
     #['ADAMA', 'DCT', 'VEDER', 'L140', 'ALAMU/N0472F410', 'DCT', 'EPARI', 'DCT', 'PARAK', 'DCT', 'VAGEN', 'DCT', 'MAKED', 'UL617', 'KEA', 'UL607', 'GIVIS', 'T514', 'XAVIS']
@@ -331,8 +409,8 @@ def parse_enroute(enroute_wpts: list[str], dep_apt: Airport, init_crz_alt_ft: fl
     for idx, wpt in enumerate(raw):
         name = wpt.split("/")[0]
 
-        if any(char.isdigit() for char in name) and not wpt[0].isdigit(): #if is an airway (last check for oceatic waypoints e.g. 81N100W, as they always begin with a number)
-            airway = parse_airway(wpt, raw[idx-1].split("/")[0], raw[idx+1].split("/")[0])
+        if any(char.isdigit() for char in name) and not wpt[0].isdigit(): #if is an airway (last check for oceanic waypoints e.g. 81N100W, as they always begin with a number)
+            airway = parse_airway(navdata, wpt, raw[idx-1].split("/")[0], raw[idx+1].split("/")[0])
             if waypoints and airway and waypoints[-1].name == airway[0].name:
                 waypoints = waypoints[:-1]
                 waypoints.extend(airway)
@@ -354,7 +432,7 @@ def parse_enroute(enroute_wpts: list[str], dep_apt: Airport, init_crz_alt_ft: fl
                 lon = lon if sign_lon == "E" else -lon
                 waypoints.append(Waypoint(name, lat, lon))
             else:
-                waypoints.append(parse_waypoint(name, dep_apt))
+                waypoints.append(parse_waypoint(navdata, name, dep_apt))
     
     #step climbs
     update_step_climbs(raw, waypoints, init_crz_alt_ft, init_crz_tas_kts)
@@ -395,6 +473,7 @@ def update_step_climbs(raw_wpts: list[str], waypoints: list[Waypoint], init_crz_
 
 def parse_alt_constraint(waypoint: str) -> AltitudeConstraint | None:
     """takes in a raw string with a fix as well as its constraints and returns a respective object or None if no constraint exists"""
+    #'NIMDU AT OR BELOW 33000 AT OR ABOVE 9000'
     if "AT OR ABOVE" in waypoint and "AT OR BELOW" in waypoint:
         alt_constraint_type = ConstraintType.WINDOW
         alt_max_ft = float(waypoint.split("AT OR BELOW")[1].lstrip().split(" ")[0])
@@ -415,6 +494,7 @@ def parse_alt_constraint(waypoint: str) -> AltitudeConstraint | None:
     return None
 
 def parse_spd_constraint(waypoint: str) -> SpeedConstraint | None:
+    #'WW676 AT OR ABOVE 5000 SPEED 230'
     """takes in a raw string with a fix as well as its constraints and returns a respective object or None if no constraint exists"""
     if "SPEED" in waypoint:
         speed_constraint_kts = float(waypoint.split("SPEED")[1].lstrip().split(" ")[0]) #extracts the speed constraint
@@ -422,30 +502,23 @@ def parse_spd_constraint(waypoint: str) -> SpeedConstraint | None:
     return None
 
 
-def init_runways(icao: str) -> list[Runway]:
+def init_runways(navdata: Navdata, icao: str) -> list[Runway]:
     """takes in an ICAO code and returns an list of runway objects with their respective attributes
-   (number, length, bearing, latitude, longitude, localizer frequency, course and threshold elevation)"""
-    runways_file = navdata_path / "NavData" / "wpNavAPT.txt"
-    with runways_file.open("r", encoding="utf-8") as f:
-        apts = next((line for line in f if icao in line), None)
+    (number, length, bearing, latitude, longitude, localizer frequency, course and threshold elevation)"""
+    return navdata.runways[icao]
 
-        #ZVARTNOTS               UDYZ08 12631083 40.147153  44.373294108.1008302838
-        #ZVARTNOTS               UDYZ08 12631 083 40.147153  44.373294 108.10 083 02838
-        #  name                   rnw  length brg    lat        lon     freq  crs  elev
-        #quite neat, actually
-
-        #todo
-
-def init_airport(icao: str, runway_in_use: str = None) -> Airport:
+def init_airport(navdata: Navdata, icao: str, runways: list[Runway], runway_in_use: str = None) -> Airport:
     """takes in an ICAO code and optionally a runway and returns an object combining everything with the coordinates"""
-    apts_file = navdata_path / "NavData" / "airports.dat"
-    with apts_file.open("r", encoding="utf-8") as f:
-        apt: str = next((line for line in f if icao in line), None)
-        #LOWW 48.110278  16.569722
-        #NFNK-18.200000-178.816111
+    lat, lon, elev_ft = navdata.airports[icao]
+    return Airport(icao, lat, lon, runways, elev_ft, runway_in_use=runway_in_use)
 
-    lat = float(apt[4:14])
-    lon = float(apt[14:27])
-    return Airport(icao, lat, lon, runway_in_use=runway_in_use)
 
-fpln_parse(EXAMPLE3)
+if __name__ == "__main__":
+    navdata: Navdata = Navdata.from_dir(navdata_path)
+
+    EXAMPLE = "LOWW/34 N0447F230 ADAM1D ADAMA DCT VEDER L140 ALAMU/N0472F410 DCT EPARI DCT PARAK DCT VAGEN DCT MAKED UL617 KEA UL607 GIVIS T514 XAVIS XAVI1A LGIR/27"
+    EXAMPLE2 = "OMDB/12R N0483F320 DAVM4G DAVMO M318 GABKO M317 RADEB N440 EMINI Z748 SRJ W32 ROVAD/N0475F340 Y4 DHN R794 NSH N39 ULDUS P574 AKUKU/N0467F360 P574 NOGBU/N0468F350 N60 KOLIB/N0466F360 N60 LOKOZ M158 LEDGI M161 MOF T793 ALOPU T173 SONIB T533 GIMON T532 NIRUT DCT 78N030E/N464F380 82N000E/M082F390 DCT PELRI/N0470F380 DCT 84N080W 81N100W 75N110W/N0465F400 70N115W/N0470F390 65N117W/N0473F410 60N118W DCT YQU DCT YDC DCT LMT J65 RBL DCT MRRLO DCT KSFO/10R"
+    EXAMPLE3 = "EDDF/07R N488F320 MARU6E MARUN NEMAL NEMA2W LOWW/34"
+    EXAMPLE4 = "UUEE/06R K0868F400 LIDR3F LIDRI T781 REPNU N858 BENIM L29 LAFAT DCT VABER DCT KORUP DCT KOMIB DCT LOHRE DCT BETEX DCT IDOSA UN857 TOLVU/N0463F390 DCT RAPOR DCT VEDUS VEDU9J LFPG/26L"
+
+    fpln_parse(navdata, EXAMPLE4)
