@@ -172,9 +172,9 @@ class Navdata:
             #          name         id    type    lat         lon    freq   ?
                 if not line:
                     continue
-                name, aid_type, lat, lon, freq = [line[24:29], line[29:33], float(line[33:43]), float(line[43:54]), float(line[54:60])]
+                name, aid_type, fix_lat, fix_lon, freq = [line[24:29], line[29:33], float(line[33:43]), float(line[43:54]), float(line[54:60])]
 
-                fixes[name].append((fix_lat, fix_lon))
+                fixes[name.strip()].append((float(fix_lat), float(fix_lon)))
 
         return dict(fixes)
 
@@ -521,4 +521,4 @@ if __name__ == "__main__":
     EXAMPLE3 = "EDDF/07R N488F320 MARU6E MARUN NEMAL NEMA2W LOWW/34"
     EXAMPLE4 = "UUEE/06R K0868F400 LIDR3F LIDRI T781 REPNU N858 BENIM L29 LAFAT DCT VABER DCT KORUP DCT KOMIB DCT LOHRE DCT BETEX DCT IDOSA UN857 TOLVU/N0463F390 DCT RAPOR DCT VEDUS VEDU9J LFPG/26L"
 
-    fpln_parse(navdata, EXAMPLE4)
+    fpln_parse(navdata, EXAMPLE2)
